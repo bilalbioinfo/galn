@@ -22,16 +22,24 @@ find_package(Threads REQUIRED)
 # bwa_cal_maxdiff must round exactly like upstream: no FMA contraction (aarch64 GCC contracts by default)
 set_source_files_properties(src/aln_host.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
-# Default: Volta to Hopper (V100=70, T4=75, A100=80, A40/A10/RTX30=86, L40/RTX40=89, H100/GH200=90).
-# Pin one to build faster, e.g. -DCMAKE_CUDA_ARCHITECTURES=90. Set before enable_language(CUDA), which otherwise
-# sets the compiler's own default (e.g. 52, too old for G-ALN).
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 70 75 80 86 89 90)
-endif()
 include(CheckLanguage)
 check_language(CUDA)
 if(NOT CMAKE_CUDA_COMPILER)
   message(FATAL_ERROR "No CUDA toolkit found: G-ALN needs CUDA 11.8 or newer (nvcc).")
+endif()
+
+# Default: Volta to Hopper (V100=70, T4=75, A100=80, A40/A10/RTX30=86, L40/RTX40=89, H100/GH200=90).
+# CUDA 13 and newer no longer support Volta (70), so it is left out there.
+# Pin one to build faster, e.g. -DCMAKE_CUDA_ARCHITECTURES=90. Set before enable_language(CUDA), which otherwise
+# sets the compiler's own default (e.g. 52, too old for G-ALN).
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  execute_process(COMMAND ${CMAKE_CUDA_COMPILER} --version OUTPUT_VARIABLE _galn_nvcc_version ERROR_QUIET)
+  string(REGEX MATCH "release ([0-9]+)\\." _galn_match "${_galn_nvcc_version}")
+  if(_galn_match AND CMAKE_MATCH_1 GREATER_EQUAL 13)
+    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+  else()
+    set(CMAKE_CUDA_ARCHITECTURES 70 75 80 86 89 90)
+  endif()
 endif()
 enable_language(CUDA)
 
