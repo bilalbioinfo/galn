@@ -211,9 +211,9 @@ extern "C" int main(int argc, char *argv[]);
 int main(int argc, char *argv[])
 {
 	int c, threads = 0;
-	const char *fa = NULL;
+	const char *fa = NULL, *range = NULL;
 	int algo = ALGO_AUTO;
-	while ((c = getopt(argc, argv, "f:t:A:v")) >= 0) {
+	while ((c = getopt(argc, argv, "f:t:A:vR:")) >= 0) {
 		if (c == 'v') galn_index_verbose = 1;
 		else if (c == 'A') {
 			if (!strcmp(optarg, "gpu")) algo = ALGO_GPU;
@@ -222,6 +222,7 @@ int main(int argc, char *argv[])
 		}
 		else if (c == 'f') fa = optarg;
 		else if (c == 't') threads = atoi(optarg);
+		else if (c == 'R') range = optarg;   /* bytes START:END of the FASTA only: one part of a multi-part index (parts.c) */
 		else return 1;
 	}
 	if (optind >= argc) {
@@ -256,9 +257,10 @@ int main(int argc, char *argv[])
 	uint8_t *pac = NULL;
 	if (fa) {
 		t = galn_realtime();
-		l_pac = galn_fasta_to_pac(fa, prefix.c_str(), &pac);
+		l_pac = range ? galn_fasta_range_to_pac(fa, range, prefix.c_str(), &pac) : galn_fasta_to_pac(fa, prefix.c_str(), &pac);
 		GALN_VLOG("[galn-index-gpu] FASTA -> .pac/.ann/.amb (l_pac=%lld): %.2f s\n", (long long)l_pac, galn_realtime() - t);
-		fprintf(stderr, "[galn index] %s: %.2f Gbp\n", fa, l_pac / 1e9);
+		if (range) fprintf(stderr, "[galn index] %s, bytes %s: %.2f Gbp\n", fa, range, l_pac / 1e9);
+		else fprintf(stderr, "[galn index] %s: %.2f Gbp\n", fa, l_pac / 1e9);
 	}
 
 	/* step 2 */
@@ -312,7 +314,9 @@ int main(int argc, char *argv[])
 	}
 	if (!done && algo != ALGO_GPU) {   /* memory-light, on all GPUs */
 		CK(cudaHostAlloc((void **)&hSamples, (m > 1 ? m - 1 : 1) * 8, cudaHostAllocDefault));
-		int64_t pr = galn_gpu_bwt(pac, l_pac, hT, hSamples);
+		galn_gpu_bwt_name = prefix.c_str();
+		int64_t pr = galn_gpu_bwt(pac, l_pac, hT, hSamples, 1);
+		pac = NULL;   /* freed by galn_gpu_bwt */
 		if (pr >= 0) {
 			primary = (uint64_t)pr; done = have_samples = 1;
 			GALN_VLOG("[galn-index-gpu] BWT and SA samples (galn_gpu_bwt): %.3f s, primary=%llu\n", galn_realtime() - t, (unsigned long long)primary);

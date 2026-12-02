@@ -19,6 +19,12 @@ extern "C" {
 
 #define GALN_SA_INTV 32
 
+/* galn index builds a reference of more bases than this as a multi-part index (--part-size changes it;
+ * multipart.h). Without --part-size the part size comes from the GPU memory
+ * (galn_auto_part_size, multipart.h): at most GALN_PART_BASES, at least GALN_PART_MIN_BASES. */
+#define GALN_PART_BASES 70000000000LL
+#define GALN_PART_MIN_BASES 16000000000LL
+
 /* galn index -v: also print the time of each step */
 extern int galn_index_verbose;
 #define GALN_VLOG(...) do { if (galn_index_verbose) fprintf(stderr, __VA_ARGS__); } while (0)
@@ -64,6 +70,18 @@ int64_t galn_fasta_to_pac(const char *fn_fa, const char *prefix, uint8_t **pac_o
 
 /* The same with the unmodified upstream bns_fasta2bntseq() on one thread */
 int64_t galn_fasta_to_pac_serial(const char *fn_fa, const char *prefix);
+
+/* The same for bytes [START, END) of a plain (not gzip) FASTA file only, range = "START:END": the files of a FASTA file
+ * holding exactly those bytes (one part of a multi-part index; the builders' hidden -R option, parts.c). The upstream
+ * fallback and GALN_FASTA_SERIAL get those bytes too, never the whole file. */
+int64_t galn_fasta_range_to_pac(const char *fn_fa, const char *range, const char *prefix, uint8_t **pac_out);
+
+/* galn index on a gzip file or a pipe (parts.c): read it as galn_fasta_to_pac() does, but stop once more than cap
+ * bytes are in memory. Returns the bytes (*len of them; *rereadable as galn_fasta_to_pac() sets it). If the input
+ * has more, *rest is the open gzFile after them (gzread() the rest, then gzclose()), else NULL. */
+uint8_t *galn_fasta_read_stream(const char *fn, int64_t cap, int64_t *len, int *rereadable, void **rest);
+/* The next galn_fasta_to_pac(fn, ...) takes these bytes (and frees them) instead of reading fn */
+void galn_fasta_preload(const char *fn, uint8_t *b, int64_t len, int rereadable);
 
 #ifdef __cplusplus
 }

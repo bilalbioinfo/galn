@@ -24,6 +24,9 @@
  * instead of the XA tag. The reader thread lists the first INT hits of the .sai record (best first, as bwa_aln2seq_core
  * lists XA hits; it draws no random numbers, so the main hit is bwa's); their positions and CIGARs are made as for XA,
  * and sam_secondary() writes them after the main record. --no-unal leaves out reads without an aligned record.
+ *
+ * A multi-part index (<prefix>.plan, G-ALN 0.2.8) is found before any other work and handled by merge.c; without a
+ * <prefix>.plan everything below runs as in 0.2.7.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +40,7 @@
 #include "utils.h"
 #include "version.h"
 #include "bam_out.h"
+#include "merge.h"
 
 #define SAMSE_BATCH 0x40000   /* reads per batch, as bwa samse */
 #define SAMSE_QUEUE 2         /* batches the reader may prepare ahead */
@@ -61,7 +65,7 @@ static int process_read(const bntseq_t *bns, const bwt_t *bwt, ubyte_t *pac, con
 	refine_read(bns, pac, s, md); // bwa_refine_gapped
 	if (k > 0) {
 		sec->l = 0;
-		if (s->type != BWA_TYPE_NO_MATCH) n_sec = sam_secondary(sec, bns, pac, s, len, k - 1, opt->mode, md);
+		if (s->type != BWA_TYPE_NO_MATCH) n_sec = sam_secondary(sec, bns, pac, s, 0, len, k - 1, opt->mode, md);
 		for (j = 0; j < s->n_multi; ++j) free(s->multi[j].cigar);
 		s->n_multi = 0; // no XA tag
 	}
@@ -74,7 +78,7 @@ static int process_read(const bntseq_t *bns, const bwt_t *bwt, ubyte_t *pac, con
 }
 
 /* -k: the first k hits of the .sai record, best first, as bwa_aln2seq_core lists hits for XA (no random numbers) */
-static void list_hits(int n_aln, const bwt_aln1_t *aln, bwa_seq_t *s, int k)
+void list_hits(int n_aln, const bwt_aln1_t *aln, bwa_seq_t *s, int k)
 {
 	int i, z = 0;
 	bwtint_t n = 0;
@@ -217,10 +221,14 @@ static int samse_usage(void)
 	        "         -r STR    read group header line such as '@RG\\tID:foo\\tSM:bar'\n"
 	        "         -l INT    BAM compression level, 0-9 [6]\n"
 	        "         --sam     write SAM instead of BAM\n"
-	        "         -v        print timing details to stderr\n\n"
+	        "         -v        print timing details to stderr\n"
+	        "         --tmp-dir DIR  multi-part index only: directory for the temporary files [the directory of -f,\n"
+	        "                   else $TMPDIR, the current directory or /tmp]\n\n"
 	        "Writes unsorted BAM with the same alignments as `bwa samse` (BWA 0.7.19); with --sam the output\n"
 	        "is identical to bwa samse's apart from the @PG header line.\n"
-	        "Uses all CPU cores of the job (or OMP_NUM_THREADS).\n\n");
+	        "Uses all CPU cores of the job (or OMP_NUM_THREADS).\n"
+	        "With a multi-part index (<prefix>.plan) and its .sai container, the hits of all parts are merged per read\n"
+	        "and written as one BAM in coordinates of the whole database; <in.fq> must then be a file (it is read twice).\n\n");
 	return 1;
 }
 
@@ -229,7 +237,7 @@ int galn_samse(int argc, char *argv[])
 {
 	int i, n_occ = 3, k = 0, no_unal = 0, verbose = 0, n_pos = 0, sam_out = 0, level = 6, bad = 0;
 	char *pos[3], *rg_line = 0, *prefix;
-	const char *fn_out = 0;
+	const char *fn_out = 0, *tmp_dir = 0;
 	double t0 = omp_get_wtime(), t_idx, t_wait = 0, t_proc = 0, t_write = 0, t;
 	long long n_reads = 0, n_sec = 0;
 	kstring_t pg = {0, 0, 0};
@@ -237,6 +245,7 @@ int galn_samse(int argc, char *argv[])
 		const char *a = argv[i];
 		if (!strcmp(a, "--sam")) { sam_out = 1; continue; }
 		if (!strcmp(a, "--no-unal")) { no_unal = 1; continue; }
+		if (!strcmp(a, "--tmp-dir")) { if (i + 1 >= argc) return samse_usage(); tmp_dir = argv[++i]; continue; }
 		if (a[0] == '-' && a[1] && !a[2]) {
 			if (a[1] == 'v') { verbose = 1; continue; }
 			if (i + 1 >= argc) return samse_usage();
@@ -250,6 +259,24 @@ int galn_samse(int argc, char *argv[])
 		else return samse_usage();
 	}
 	if (n_pos != 3) return samse_usage();
+	{ // a multi-part index (<prefix>.plan, 0.2.8), before any other work; without a plan: the 0.2.7 path below
+		char err[GALN_ERRLEN];
+		galn_plan_t plan;
+		int kind = galn_index_kind(pos[0], &plan, err), ret;
+		if (kind < 0) {
+			fprintf(stderr, "[galn samse] %s\n", err);
+			return 1;
+		}
+		if (kind == 1) {
+			samse_args_t sa = { .prefix = pos[0], .fn_sai = pos[1], .fn_reads = pos[2], .fn_out = fn_out, .tmp_dir = tmp_dir,
+			                    .rg_line = rg_line, .n_occ = n_occ, .k = k, .no_unal = no_unal, .sam_out = sam_out, .level = level,
+			                    .verbose = verbose, .argc = argc, .argv = argv };
+			ret = galn_samse_multi(&sa, &plan);
+			galn_plan_free(&plan);
+			free(rg_line);
+			return ret;
+		}
+	}
 	if ((prefix = bwa_idx_infer_prefix(pos[0])) == 0) {
 		fprintf(stderr, "[galn samse] fail to locate the index %s\n", pos[0]);
 		return 1;

@@ -1,5 +1,6 @@
 /* bam_out.c — see bam_out.h. Record encoding follows the SAM/BAM specification (v1) and htslib's
  * choices where the spec leaves one (smallest integer type for 'i' tags, bin of unmapped reads). */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -76,7 +77,13 @@ static void flush_blocks(bam_out_t *b, int all)
 bam_out_t *bam_out_open(FILE *fp, int level, const char *hdr, const bntseq_t *bns)
 {
 	bam_out_t *b = (bam_out_t*)calloc(1, sizeof(bam_out_t));
-	int i, absent, l_text = (int)strlen(hdr);
+	int i, absent, l_text;
+	size_t l_hdr = strlen(hdr);
+	if (l_hdr > INT32_MAX) { // l_text is an int32 in BAM
+		fprintf(stderr, "[galn] the SAM header has %zu bytes, more than a BAM header can hold (2^31-1 bytes): write SAM with --sam\n", l_hdr);
+		exit(1);
+	}
+	l_text = (int)l_hdr;
 	b->fp = fp;
 	b->level = level < 0? 0 : level > 9? 9 : level;
 	b->ref = kh_init(s2i);

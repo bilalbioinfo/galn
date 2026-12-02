@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include "aln_il.h"
 
 static void *xrealloc(void *p, size_t n)
@@ -19,6 +21,17 @@ void aln_il_init(aln_il_t *il, const uint32_t *bwt, const bwtgpu_meta_t *bm, con
     memset(il, 0, sizeof(*il));
     il->bwt = bwt; il->bm = bm; il->cnt_table = cnt_table;
     il->n = n < 1? 1 : n > ALN_IL_MAX? ALN_IL_MAX : n;
+    {   /* a slot gives back the pages of its stack pool beyond GALN_POOL_KEEP_MB (default 1) after a read that touched
+         * more than GALN_POOL_RELEASE_MB (default 16; 0: never). Rarely: each madvise also invalidates TLB entries of
+         * the GPUs (on GH200, releasing after every read deeper than 2 MB slowed the GPU kernels 2.5x) */
+        const char *e = getenv("GALN_POOL_KEEP_MB"), *t = getenv("GALN_POOL_RELEASE_MB");
+        double keep = e && *e? atof(e) : 1.0, rel = t && *t? atof(t) : 16.0;
+        long pg = sysconf(_SC_PAGESIZE);
+        il->page = pg > 0? (size_t)pg : 4096;
+        il->keep_bytes = keep > 0? (size_t)(keep * 1048576.0) : 0;
+        il->rel_min = rel > 0? (size_t)(rel * 1048576.0) : 0;
+        if (il->rel_min && il->rel_min < il->keep_bytes) il->rel_min = il->keep_bytes;
+    }
     for (s = 0; s < il->n; ++s) {
         aln_ws_init(&il->slot[s].ws);
         aln_ws_prealloc(&il->slot[s].ws, pool_cap, n_stacks, max_len, seed_len);
@@ -71,6 +84,26 @@ static int begin(aln_il_t *il, aln_il_slot_t *S)
     return 0;
 }
 
+void aln_il_release(aln_il_t *il, int s)
+{
+    aln_il_slot_t *S = &il->slot[s];
+    long hw = S->st.top > S->hiwat? S->st.top : S->hiwat;
+    size_t used = (size_t)hw * sizeof(bwtgap_entry_t), cap = (size_t)S->ws.pool_cap * sizeof(bwtgap_entry_t);
+    S->hiwat = 0;
+    S->status = ALN_IL_IDLE;
+    if (used > cap) used = cap;
+    if (!il->rel_min || !S->ws.pool || used <= il->rel_min) return;
+    {
+        uintptr_t base = (uintptr_t)S->ws.pool, pg = il->page;
+        uintptr_t lo = (base + il->keep_bytes + pg - 1) / pg * pg;
+        uintptr_t hi = (base + used + pg - 1) / pg * pg, lim = (base + cap) / pg * pg;
+        if (hi > lim) hi = lim;   /* whole pages inside the pool only */
+        if (hi > lo && madvise((void*)lo, hi - lo, MADV_DONTNEED) == 0) {
+            ++il->n_rel; il->rel_bytes += (double)(hi - lo);
+        }
+    }
+}
+
 void aln_il_start(aln_il_t *il, int s, const sai_gap_opt_t *o, const bwtgap_opt_t *b, int n_stacks,
                   const read_t *r, int tag)
 {
@@ -109,6 +142,7 @@ static int regrow(aln_il_t *il, aln_il_slot_t *S, int ret)
         ws->aln_cap *= 2;
         ws->aln = (bwtgap_aln_t*)xrealloc(ws->aln, (size_t)ws->aln_cap * sizeof(bwtgap_aln_t));
     } else return 0;
+    if (S->st.top > S->hiwat) S->hiwat = S->st.top;   /* begin() resets top: keep the pages it touched counted */
     S->status = ALN_IL_RUN;
     begin(il, S);
     return 1;

@@ -43,6 +43,7 @@ typedef struct {
     bwtgap_entry_t e;
     int i, m, m_seed;
     uint64_t k, l;
+    long hiwat;                 /* most entries the read's stack used (also before a regrow), for aln_il_release */
 } aln_il_slot_t;
 
 typedef struct {
@@ -50,6 +51,11 @@ typedef struct {
     const bwtgpu_meta_t *bm;
     const uint32_t *cnt_table;
     int n;                      /* slots in use (1..ALN_IL_MAX) */
+    size_t keep_bytes;          /* aln_il_release keeps this much of each slot's stack pool */
+    size_t rel_min;             /* ... and gives pages back only after a read that touched more than this (0: never) */
+    size_t page;
+    long n_rel;                 /* releases, and the bytes they gave back (counted to the touched end) */
+    double rel_bytes;
     aln_il_slot_t slot[ALN_IL_MAX];
 } aln_il_t;
 
@@ -60,6 +66,12 @@ void aln_il_free(aln_il_t *il);
 /* start read r (caller id `tag`) in an idle slot s */
 void aln_il_start(aln_il_t *il, int s, const sai_gap_opt_t *o, const bwtgap_opt_t *b, int n_stacks,
                   const read_t *r, int tag);
+
+/* slot s is finished with (its read DONE and taken, or dropped): the slot becomes ALN_IL_IDLE, and the pages of its
+ * stack pool beyond keep_bytes that the read touched go back to the system (madvise MADV_DONTNEED; they read as
+ * zero when touched again). The output cannot change: every pool entry is written by bwtgap_push before it is
+ * read, and begin() resets the stack. Without this, each slot keeps the pages of the deepest read it ever ran. */
+void aln_il_release(aln_il_t *il, int s);
 
 /* one round: half A on every running slot, then half B on every slot waiting for its
  * counts. Slots that finish become ALN_IL_DONE (records in slot.ws.aln, count in ret). */

@@ -166,10 +166,23 @@ static void put_cigar(kstring_t *o, const bwa_cigar_t *c, int n, int len, int cl
 	}
 }
 
-int sam_secondary(kstring_t *o, const bntseq_t *bns, ubyte_t *pac, const bwa_seq_t *p, int len, int max, int mode,
-                  kstring_t *md)
+int sam_secondary(kstring_t *o, const bntseq_t *bns, ubyte_t *pac, const bwa_seq_t *p, const bwa_seq_t *mate, int len,
+                  int max, int mode, kstring_t *md)
 {
-	int i, j, n = 0;
+	int i, j, n = 0, flag = 0x100, m_seqid = -1;
+	bwtint_t m_pos = 0;
+	if (mate) { // galn sampe -k: the pair flags of the read and its mate's strand or unmapped bit, as sam_line
+		flag |= p->extra_flag & (SAM_FPD|SAM_FR1|SAM_FR2);
+		if (mate->type != BWA_TYPE_NO_MATCH) {
+			if (mate->strand) flag |= SAM_FMR;
+			m_pos = mate->pos;
+			bns_cnt_ambi(bns, mate->pos, mate->len, &m_seqid); // as sam_line
+		} else { // sam_line places an unmapped mate at this read's main hit
+			flag |= SAM_FMU;
+			m_pos = p->pos;
+			bns_cnt_ambi(bns, p->pos, 1, &m_seqid);
+		}
+	}
 	for (i = 0; i < p->n_multi && n < max; ++i) {
 		const bwt_multi1_t *q = p->multi + i;
 		int seqid, nm, span = (int)(pos_end_multi(q, len) - q->pos);
@@ -177,10 +190,16 @@ int sam_secondary(kstring_t *o, const bntseq_t *bns, ubyte_t *pac, const bwa_seq
 		bns_cnt_ambi(bns, q->pos, span, &seqid);
 		if (q->pos + span - bns->anns[seqid].offset > bns->anns[seqid].len) continue; // bridges two reference sequences
 		mdz = bwa_cal_md1(q->n_cigar, q->cigar, len, q->pos, q->strand? p->rseq : p->seq, bns->l_pac, pac, md, &nm);
-		ksprintf(o, "%s\t%d\t%s\t%d\t0\t", p->name, 0x100 | (q->strand? SAM_FSR : 0), bns->anns[seqid].name,
+		ksprintf(o, "%s\t%d\t%s\t%d\t0\t", p->name, flag | (q->strand? SAM_FSR : 0), bns->anns[seqid].name,
 		         (int)(q->pos - bns->anns[seqid].offset + 1));
 		put_cigar(o, q->cigar, q->n_cigar, len, p->full_len - len, q->strand);
-		kputs("\t*\t0\t0\t", o);
+		if (mate) { // RNEXT, PNEXT: the mate's main record; TLEN as sam_line, from this hit's 5' end
+			long long isize = 0;
+			if (mate->type != BWA_TYPE_NO_MATCH && m_seqid == seqid)
+				isize = pos_5(mate) - (q->strand? pos_end_multi(q, len) : (int64_t)q->pos);
+			ksprintf(o, "\t%s\t%d\t%lld\t", m_seqid == seqid? "=" : bns->anns[m_seqid].name,
+			         (int)(m_pos - bns->anns[m_seqid].offset + 1), isize);
+		} else kputs("\t*\t0\t0\t", o);
 		if (q->strand == 0) for (j = 0; j < p->full_len; ++j) kputc("ACGTN"[p->seq[j]], o);
 		else for (j = p->full_len - 1; j >= 0; --j) kputc("TGCAN"[p->seq[j]], o);
 		kputc('\t', o);

@@ -32,6 +32,18 @@
 
 namespace {
 
+/* 40-bit fields packed 5 bytes each (little endian): the tied suffixes of pass 1 and the tie stage's host state */
+__host__ __device__ __forceinline__ uint64_t ld40(const uint8_t *a, uint64_t i)
+{
+	const uint8_t *p = a + 5 * i;
+	return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32;
+}
+__host__ __device__ __forceinline__ void st40(uint8_t *a, uint64_t i, uint64_t v)
+{
+	uint8_t *p = a + 5 * i;
+	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); p[4] = (uint8_t)(v >> 32);
+}
+
 /* where a final suffix goes */
 struct Out {
 	uint8_t *Lc;            /* pass 1: BWT symbols of the chunk's ranks (index j - row0), else NULL */
@@ -206,10 +218,11 @@ __global__ void round_finish_kernel(const uint64_t *__restrict__ T, const uint64
 	}
 }
 
+/* (position, rank, group rank) of the tied suffixes, 15 bytes each */
 __global__ void tied_out_kernel(const uint64_t *__restrict__ P, const uint64_t *__restrict__ S, const uint64_t *__restrict__ G,
-                                uint64_t t, uint64_t row0, uint64_t *__restrict__ out)
+                                uint64_t t, uint64_t row0, uint8_t *__restrict__ out)
 {
-	GRID_STRIDE(i, t) { out[3 * i] = P[i]; out[3 * i + 1] = row0 + S[i]; out[3 * i + 2] = row0 + G[i]; }
+	GRID_STRIDE(i, t) { st40(out, 3 * i, P[i]); st40(out, 3 * i + 1, row0 + S[i]); st40(out, 3 * i + 2, row0 + G[i]); }
 }
 
 /* ---------------- driver ---------------- */
@@ -230,6 +243,7 @@ struct Ctx {
 	int probe;                /* count the tied suffixes per depth only (pass 1, nothing kept) */
 	std::vector<double> tied_at;   /* probe: tied suffixes after 32 (d + 1) symbols */
 	uint64_t not_refined;     /* probe: suffixes in tied groups larger than a refinement batch */
+	int dmax;                 /* pass 1: most text rounds of a batch (a suffix it left untied has an LCP below 32 (dmax + 1)) */
 };
 
 static uint64_t dval(const ull *p) { ull v; GCK(cudaMemcpy(&v, p, 8, cudaMemcpyDeviceToHost)); return v; }
@@ -256,11 +270,11 @@ static int flagged(Ctx &X, const uint64_t *in, const uint8_t *flags, uint64_t *o
 }
 
 /* Sort one chunk. Pass 1 (mark == NULL) writes the BWT symbols and SA samples of its final suffixes to Lf and
- * samples and puts the tied ones (position, rank, group rank) in U; returns the refinement rounds done.
+ * samples and puts the tied ones (position, rank, group rank; 40 bits each) in U; returns the refinement rounds done.
  * Pass 2 writes (position, rank) of the chunk's `want` marked suffixes to qpos/qrank (in any order), refining
  * until none of them is tied. */
 static int sort_chunk(Ctx &X, const Chunk &ch, const uint32_t *mark, uint64_t *qpos, uint64_t *qrank, uint64_t want,
-                      uint8_t *Lf, uint64_t *samples, std::vector<uint64_t> *U)
+                      uint8_t *Lf, uint64_t *samples, std::vector<uint8_t> *U)
 {
 	const uint64_t n = X.n, C = X.C, TC = X.TC, c = ch.c, row0 = ch.row0;
 	uint64_t *pool = X.pool;
@@ -391,6 +405,7 @@ static int sort_chunk(Ctx &X, const Chunk &ch, const uint32_t *mark, uint64_t *q
 					if (b == 0) break;
 				}
 			}
+			if (!mark) X.dmax = std::max(X.dmax, (int)db);
 			if (b) {   /* keep the batch's tied suffixes: [s0, s0 + b) -> [w, w + b), through wb[0] */
 				if (w != s0)
 					for (uint64_t k = 0; k < b; k += TB) {
@@ -414,13 +429,13 @@ static int sort_chunk(Ctx &X, const Chunk &ch, const uint32_t *mark, uint64_t *q
 		GCK(cudaMemcpy(Lf + row0 + 1, X.Lc, c, cudaMemcpyDeviceToHost));
 		if (k_hi >= k_lo) GCK(cudaMemcpy(samples + k_lo - 1, X.Sc, (k_hi - k_lo + 1) * 8, cudaMemcpyDeviceToHost));
 		if (t) {   /* (position, rank, group rank) triplets, staged in [3C, 4C), which the tied lists never use */
-			uint64_t *stage = pool + 3 * C;
+			uint8_t *stage = (uint8_t*)(pool + 3 * C);
 			size_t old = U->size();
-			U->resize(old + 3 * t);
-			for (uint64_t b = 0; b < t; b += C / 3) {
-				uint64_t m = std::min<uint64_t>(C / 3, t - b);
+			U->resize(old + 15 * t);
+			for (uint64_t b = 0; b < t; b += C / 2) {
+				uint64_t m = std::min<uint64_t>(C / 2, t - b);
 				tied_out_kernel<<<nblocks(m), TPB>>>(Pt + b, St + b, Gt + b, m, row0, stage);
-				GCK(cudaMemcpy(U->data() + old + 3 * b, stage, m * 24, cudaMemcpyDeviceToHost));
+				GCK(cudaMemcpy(U->data() + old + 15 * b, stage, m * 15, cudaMemcpyDeviceToHost));
 			}
 		}
 	} else {
@@ -555,11 +570,15 @@ static void pass2(std::vector<Dev*> &act, const std::vector<Chunk> &chunks, cons
 
 }  // namespace
 
-extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, uint64_t *samples)
+#include "gpu_sa_tie.cuh"
+
+extern "C" const char *galn_gpu_bwt_name = NULL;
+
+extern "C" int64_t galn_gpu_bwt(uint8_t *pac, int64_t l_pac, uint8_t *Lf, uint64_t *samples, int take_pac)
 {
 	const uint64_t n = 2 * (uint64_t)l_pac, nw = (n + 31) / 32 + 2, ns = (n + 32) / 32 - 1, nmw = n / 32 + 1;
 	double t0 = galn_realtime(), t = t0;
-	if (n < 2 || n >= (1ULL << 40)) return -1;
+	if (n < 2 || n >= (1ULL << 40)) { if (take_pac) free(pac); return -1; }
 	int dev0 = 0, nall = 1;
 	GCK(cudaGetDevice(&dev0));
 	if (cudaGetDeviceCount(&nall) != cudaSuccess || nall < 1) { cudaGetLastError(); nall = 1; }
@@ -577,18 +596,25 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 	uint64_t *T = (uint64_t*)M.get(nw * 8);
 	ull *cnt = (ull*)M.get(NBUCKET * 8);
 	X.ctr = (ull*)M.get(64 * 8);
-	if (!T || !cnt || !X.ctr) { GALN_VLOG("[galn-gpu-bwt] n=%llu: the text (%.1f GB) does not fit in device memory\n", (ull)n, nw * 8 / 1e9); return -1; }
+	if (!T || !cnt || !X.ctr) {
+		GALN_VLOG("[galn-gpu-bwt] n=%llu: the text (%.1f GB) does not fit in device memory\n", (ull)n, nw * 8 / 1e9);
+		if (take_pac) free(pac);
+		return -1;
+	}
 	X.T = T;
 	{
 		uint64_t lb = (l_pac + 3) / 4;
 		uint8_t *dpac = (uint8_t*)M.get(lb);
-		if (!dpac) return -1;
+		if (!dpac) { if (take_pac) free(pac); return -1; }
 		GCK(cudaMemcpy(dpac, pac, lb, cudaMemcpyHostToDevice));
 		text_kernel<<<nblocks(nw), TPB>>>(dpac, (uint64_t)l_pac, n, nw, T);
 		GCK(cudaGetLastError());
 		GCK(cudaDeviceSynchronize());
 		M.put(dpac);
 	}
+	const uint8_t pac0 = pac[0];
+	if (take_pac) free(pac);   /* the rest needs the text on the GPUs only (frees n/8 bytes of host memory) */
+	pac = NULL;
 	GCK(cudaMemset(cnt, 0, NBUCKET * 8));
 	hist_kernel<<<nblocks(n), TPB>>>(T, n, cnt);
 	GCK(cudaGetLastError());
@@ -665,7 +691,7 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 		for (const Chunk &ch : chunks) rows += ch.c;
 		if (rows != n) { fprintf(stderr, "[galn index] internal error: %llu rows, expected %llu\n", (ull)rows, (ull)n); exit(4); }
 	}
-	std::vector<std::vector<uint64_t>> Uc(chunks.size());   /* tied suffixes of each chunk: (position, rank, group rank), in rank order */
+	std::vector<std::vector<uint8_t>> Uc(chunks.size());   /* tied suffixes of each chunk: (position, rank, group rank), 15 bytes, in rank order */
 	std::vector<int> depth(chunks.size(), 0);
 	for (Dev *G : act) { GCK(cudaSetDevice(G->id)); GCK(cudaMemset(G->X.ctr + 3, 0xff, 8)); }
 	{
@@ -686,6 +712,7 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 	for (Dev *G : act) {
 		GCK(cudaSetDevice(G->id));
 		prim = std::min<uint64_t>(prim, dval(G->X.ctr + 3));
+		X.dmax = std::max(X.dmax, G->X.dmax);
 		if (G != act[0]) {
 			X.t_sort += G->X.t_sort; X.not_refined += G->X.not_refined;
 			if (X.tied_at.size() < G->X.tied_at.size()) X.tied_at.resize(G->X.tied_at.size(), 0);
@@ -699,7 +726,7 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 	for (size_t i = 0; i < chunks.size(); ++i) {
 		if (!Uc[i].empty()) min_depth = std::min(min_depth, KSYM * (depth[i] + 1));
 		max_rounds = std::max(max_rounds, depth[i]);
-		uat[i + 1] = uat[i] + Uc[i].size() / 3;
+		uat[i + 1] = uat[i] + Uc[i].size() / 15;
 	}
 	const uint64_t u = uat[chunks.size()];
 	double t_p1 = galn_realtime() - t;
@@ -720,10 +747,10 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 	uint64_t h = min_depth == INT_MAX ? KSYM : (uint64_t)min_depth;
 	double t_p2 = 0, t_park = 0;
 	D[0].MC.release();   /* device 0's chunk buffers come back for each pass 2 */
+	TieStats tst;
 	if (u) {
 		uint32_t *mark = (uint32_t*)M.get(nmw * 4);
 		D[0].mark = mark;
-		if (!mark || u >= (uint64_t)INT_MAX - 4096) { GALN_VLOG("[galn-gpu-bwt] %llu tied suffixes: too many\n", (ull)u); return -1; }
 		/* the doubling state: the tied suffixes by id (positions, group ranks), their positions sorted with their
 		 * ids, and the a active ones (ids and ranks in list order, three more buffers for sorting, flags, output) */
 		DevMem MS;
@@ -743,7 +770,19 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 			if (!ok) MS.release();
 			return ok;
 		};
-		if (!state_alloc(u)) { GALN_VLOG("[galn-gpu-bwt] %llu tied suffixes do not fit in device memory\n", (ull)u); return -1; }
+		/* the doubling on device 0 when its state fits there (and below GALN_GPU_BWT_TIE_MB, a testing cap on the device
+		 * memory of the tie stage), else the tie stage in batches over all GPUs with the state in host memory */
+		const char *env_tie = getenv("GALN_GPU_BWT_TIE_MB");
+		const double tie_cap = env_tie ? atof(env_tie) * 1048576.0 : -1;
+		if (!mark || u >= (uint64_t)INT_MAX - 4096 || (tie_cap >= 0 && 110.0 * u > tie_cap) || !state_alloc(u)) {
+			MS.release(); M.put(mark); D[0].mark = mark = NULL;
+			GALN_VLOG("[galn-gpu-bwt] %llu tied suffixes do not fit on device 0: tie stage in batches on %d GPU(s), state in host memory\n",
+			          (ull)u, na);
+			tst = tie_stage(act, chunks, C, tmp_bytes, Uc, uat, u, h, (uint64_t)KSYM * (X.dmax + 1), tie_cap, Lf, samples, n, l_pac);
+			rounds = tst.rounds; epochs = tst.epochs; h = tst.h; t_p2 = tst.t_p2;
+			if (tst.prim != UINT64_MAX) GCK(cudaMemcpy(X.ctr + 3, &tst.prim, 8, cudaMemcpyHostToDevice));   /* $ among the tied */
+			goto doubling_done;   /* (leaves this block: its buffers are freed) */
+		}
 		/* ids are the chunks' order (rank order): perm = identity, Row = ranks */
 		{
 			std::vector<uint64_t> a(u);
@@ -752,11 +791,11 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 			for (int f = 0; f < 3; ++f) {
 #pragma omp parallel for schedule(dynamic)
 				for (int64_t i = 0; i < (int64_t)chunks.size(); ++i)
-					for (uint64_t j = 0; j < uat[i + 1] - uat[i]; ++j) a[uat[i] + j] = Uc[i][3 * j + fld[f]];
+					for (uint64_t j = 0; j < uat[i + 1] - uat[i]; ++j) a[uat[i] + j] = ld40(Uc[i].data(), 3 * j + fld[f]);
 				GCK(cudaMemcpy(dst[f], a.data(), u * 8, cudaMemcpyHostToDevice));
 			}
 		}
-		std::vector<std::vector<uint64_t>>().swap(Uc);
+		std::vector<std::vector<uint8_t>>().swap(Uc);
 		{   /* tied positions sorted, with their ids */
 			GCK(cudaMemcpy(bf[0], upos, u * 8, cudaMemcpyDeviceToDevice));
 			iota_kernel<<<nblocks(u), TPB>>>(bf[2], u);
@@ -895,12 +934,13 @@ extern "C" int64_t galn_gpu_bwt(const uint8_t *pac, int64_t l_pac, uint8_t *Lf, 
 			if (dval(err)) { fprintf(stderr, "[galn index] internal error: %llu ranks not found\n", (ull)dval(err)); exit(4); }
 		}
 	}
+doubling_done:
 	double t_b = galn_realtime() - t;
 
 	/* ---- the $ row and checks ---- */
 	t = galn_realtime();
 	const uint64_t primary = dval(X.ctr + 3);
-	Lf[0] = (uint8_t)(3 - (pac[0] >> 6 & 3));   /* L of the $ row is T[n-1] = complement of F[0] */
+	Lf[0] = (uint8_t)(3 - (pac0 >> 6 & 3));   /* L of the $ row is T[n-1] = complement of F[0] */
 	uint64_t bad_l = 0, bad_s = 0;
 #pragma omp parallel for schedule(static) reduction(+:bad_l)
 	for (int64_t i = 1; i <= (int64_t)n; ++i) bad_l += Lf[i] == L_UNSET;
