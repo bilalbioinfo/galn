@@ -15,7 +15,7 @@
 int main(int argc, char *argv[])
 {
 	int c, threads = 0;
-	const char *fa = NULL, *prefix;
+	const char *fa = NULL, *range = NULL, *prefix;
 	char *fn;
 	int64_t l_pac, n, i, j0 = -1, n_samples;
 	uint8_t *pac, *T, *L;
@@ -24,10 +24,11 @@ int main(int argc, char *argv[])
 	uint32_t *buf;
 	double t0 = galn_realtime(), t;
 
-	while ((c = getopt(argc, argv, "t:f:v")) >= 0) {
+	while ((c = getopt(argc, argv, "t:f:vR:")) >= 0) {
 		if (c == 'v') galn_index_verbose = 1;
 		else if (c == 't') threads = atoi(optarg);
 		else if (c == 'f') fa = optarg;
+		else if (c == 'R') range = optarg;   /* bytes START:END of the FASTA only: one part of a multi-part index (parts.c) */
 		else return 1;
 	}
 	if (optind >= argc) {
@@ -47,9 +48,10 @@ int main(int argc, char *argv[])
 	pac = NULL;
 	if (fa) {
 		t = galn_realtime();
-		l_pac = galn_fasta_to_pac(fa, prefix, &pac);
+		l_pac = range ? galn_fasta_range_to_pac(fa, range, prefix, &pac) : galn_fasta_to_pac(fa, prefix, &pac);
 		GALN_VLOG("[galn-index-cpu] FASTA -> .pac/.ann/.amb (l_pac=%lld): %.2f s\n", (long long)l_pac, galn_realtime() - t);
-		fprintf(stderr, "[galn index] %s: %.2f Gbp\n", fa, l_pac / 1e9);
+		if (range) fprintf(stderr, "[galn index] %s, bytes %s: %.2f Gbp\n", fa, range, l_pac / 1e9);
+		else fprintf(stderr, "[galn index] %s: %.2f Gbp\n", fa, l_pac / 1e9);
 	}
 	fprintf(stderr, "[galn index] building the index on the CPU (%d threads)\n", threads);
 

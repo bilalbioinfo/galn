@@ -11,6 +11,10 @@
  *      as in the serial code; runs of the same ambiguous character make the .amb holes.
  * Inputs this does not reproduce (FASTQ records, NUL or non-ASCII bytes in a sequence, a sequence of 2^31 bases
  * or more) are read by the upstream code instead.
+ * One part of a multi-part index (galn_fasta_range_to_pac, parts.c): only bytes [start, end) of the plain file are
+ * read, and everything after that, the upstream fallback included, sees exactly those bytes: the files are those of
+ * a FASTA file holding them. galn index reads a gzip or pipe input itself (galn_fasta_read_stream, at most the part
+ * size in memory) and hands it over with galn_fasta_preload().
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -55,47 +59,49 @@ static uint64_t lcg_skip(uint64_t x, uint64_t k)
 
 /* ---- input ---- */
 
-/* The whole input as gzread() gives it to upstream. *rereadable: the file can be opened again by its name. */
-static uint8_t *read_all(const char *fn, int64_t *len, int *rereadable)
+/* Bytes [start, start + size) of a plain file, read on all threads; closes fd */
+static uint8_t *read_range(int fd, const char *fn, int64_t start, int64_t size)
 {
-	int fd = strcmp(fn, "-") ? open(fn, O_RDONLY) : 0;
-	struct stat st;
-	uint8_t *b, m[2];
-	int64_t n = 0, cap = 1 << 26;
-	gzFile g;
-	if (fd < 0) fatal(fn, strerror(errno));
-	if (fstat(fd, &st) != 0) fatal(fn, strerror(errno));
-	*rereadable = fd != 0 && S_ISREG(st.st_mode);
-	if (*rereadable && st.st_size >= 2 && pread(fd, m, 2, 0) == 2 && !(m[0] == 0x1f && m[1] == 0x8b)) {
-		/* not gzip: gzread() would copy it unchanged; read it on all threads */
-		const int64_t size = st.st_size, chunk = 64 << 20;
-		int fail = 0;
-		if (!(b = (uint8_t*)malloc(size + 1))) fatal(fn, "out of memory");
+	const int64_t chunk = 64 << 20;
+	int fail = 0;
+	uint8_t *b;
+	if (!(b = (uint8_t*)malloc(size + 1))) fatal(fn, "out of memory");
 #pragma omp parallel for schedule(dynamic, 1) reduction(|:fail)
-		for (int64_t o = 0; o < size; o += chunk) {
-			int64_t p = o, e = o + chunk < size ? o + chunk : size;
-			while (p < e) {
-				ssize_t r = pread(fd, b + p, e - p, p);
-				if (r <= 0) { fail = 1; break; }
-				p += r;
-			}
+	for (int64_t o = 0; o < size; o += chunk) {
+		int64_t p = o, e = o + chunk < size ? o + chunk : size;
+		while (p < e) {
+			ssize_t r = pread(fd, b + p, e - p, start + p);
+			if (r <= 0) { fail = 1; break; }
+			p += r;
 		}
-		close(fd);
-		if (fail) fatal(fn, "read error");
-		*len = size;
-		return b;
 	}
-	if (S_ISFIFO(st.st_mode)) fcntl(fd, F_SETPIPE_SZ, 1 << 20);   /* fewer, larger reads from `cat` and the like */
+	close(fd);
+	if (fail) fatal(fn, "read error");
+	return b;
+}
+
+static gzFile open_stream(int fd, const char *fn, const struct stat *st)
+{
+	gzFile g;
+	if (S_ISFIFO(st->st_mode)) fcntl(fd, F_SETPIPE_SZ, 1 << 20);   /* fewer, larger reads from `cat` and the like */
 	if (!(g = gzdopen(fd, "r"))) fatal(fn, "out of memory");
 	gzbuffer(g, 1 << 22);
-	if (!(b = (uint8_t*)malloc(cap))) fatal(fn, "out of memory");
+	return g;
+}
+
+/* A gzip file or a pipe through zlib, as upstream reads it: to the end, or (cap > 0) until more than cap bytes are read */
+static uint8_t *read_stream(gzFile g, const char *fn, int64_t cap, int64_t *len)
+{
+	uint8_t *b;
+	int64_t n = 0, m = 1 << 26;
+	if (!(b = (uint8_t*)malloc(m))) fatal(fn, "out of memory");
 	for (;;) {
 		int r;
-		if (cap - n < (1 << 24)) {
-			cap *= 2;
-			if (!(b = (uint8_t*)realloc(b, cap))) fatal(fn, "out of memory");
+		if (m - n < (1 << 24)) {
+			m *= 2;
+			if (!(b = (uint8_t*)realloc(b, m))) fatal(fn, "out of memory");
 		}
-		r = gzread(g, b + n, (unsigned)(cap - n - 1 < (1 << 30) ? cap - n - 1 : (1 << 30)));
+		r = gzread(g, b + n, (unsigned)(m - n - 1 < (1 << 30) ? m - n - 1 : (1 << 30)));
 		if (r < 0) {
 			int e;
 			const char *msg = gzerror(g, &e);
@@ -103,10 +109,69 @@ static uint8_t *read_all(const char *fn, int64_t *len, int *rereadable)
 		}
 		if (r == 0) break;
 		n += r;
+		if (cap > 0 && n > cap) break;
 	}
-	gzclose(g);
 	*len = n;
 	return b;
+}
+
+/* galn_fasta_preload(): a gzip file or a pipe that galn index has read already */
+static struct { const char *fn; uint8_t *b; int64_t n; int rereadable; } preload;
+
+/* The whole input as gzread() gives it to upstream, or, with start >= 0, bytes [start, end) of a plain file (a part of
+ * a multi-part index). *rereadable: the upstream code can open the file again by its name and get the same bytes. */
+static uint8_t *read_all(const char *fn, int64_t *len, int *rereadable, int64_t start, int64_t end)
+{
+	int fd;
+	struct stat st;
+	uint8_t *b, m[2];
+	gzFile g;
+	if (start < 0 && preload.b && !strcmp(fn, preload.fn)) {
+		b = preload.b; *len = preload.n; *rereadable = preload.rereadable;
+		preload.b = NULL;
+		return b;
+	}
+	fd = strcmp(fn, "-") ? open(fn, O_RDONLY) : 0;
+	if (fd < 0) fatal(fn, strerror(errno));
+	if (fstat(fd, &st) != 0) fatal(fn, strerror(errno));
+	*rereadable = fd != 0 && S_ISREG(st.st_mode);
+	if (start >= 0) {   /* a part: the upstream fallback must get these bytes, not the whole file */
+		if (!*rereadable || end <= start || end > st.st_size || (pread(fd, m, 2, 0) == 2 && m[0] == 0x1f && m[1] == 0x8b))
+			fatal(fn, "the byte range of the part is not in this plain (not gzip) file");
+		*rereadable = 0;
+		*len = end - start;
+		return read_range(fd, fn, start, end - start);
+	}
+	if (*rereadable && st.st_size >= 2 && pread(fd, m, 2, 0) == 2 && !(m[0] == 0x1f && m[1] == 0x8b)) {
+		/* not gzip: gzread() would copy it unchanged; read it on all threads */
+		*len = st.st_size;
+		return read_range(fd, fn, 0, st.st_size);
+	}
+	g = open_stream(fd, fn, &st);
+	b = read_stream(g, fn, 0, len);
+	gzclose(g);
+	return b;
+}
+
+uint8_t *galn_fasta_read_stream(const char *fn, int64_t cap, int64_t *len, int *rereadable, void **rest)
+{
+	int fd = strcmp(fn, "-") ? open(fn, O_RDONLY) : 0;
+	struct stat st;
+	gzFile g;
+	uint8_t *b;
+	if (fd < 0) fatal(fn, strerror(errno));
+	if (fstat(fd, &st) != 0) fatal(fn, strerror(errno));
+	*rereadable = fd != 0 && S_ISREG(st.st_mode);
+	g = open_stream(fd, fn, &st);
+	b = read_stream(g, fn, cap, len);
+	if (*len > cap) *rest = g;
+	else { gzclose(g); *rest = NULL; }
+	return b;
+}
+
+void galn_fasta_preload(const char *fn, uint8_t *b, int64_t len, int rereadable)
+{
+	preload.fn = fn; preload.b = b; preload.n = len; preload.rereadable = rereadable;
 }
 
 /* ---- kseq_read() rules ---- */
@@ -327,7 +392,8 @@ static void write_pac(const char *prefix, const uint8_t *pac, int64_t l_pac)   /
 	free(fn);
 }
 
-int64_t galn_fasta_to_pac(const char *fn, const char *prefix, uint8_t **pac_out)
+/* start < 0: the whole input; else bytes [start, end) of it (a part of a multi-part index) */
+static int64_t fasta_to_pac(const char *fn, const char *prefix, uint8_t **pac_out, int64_t start, int64_t end)
 {
 	const int T = omp_get_max_threads();
 	double t0 = galn_realtime(), t1, t2;
@@ -343,8 +409,14 @@ int64_t galn_fasta_to_pac(const char *fn, const char *prefix, uint8_t **pac_out)
 	bntseq_t *bns;
 
 	if (pac_out) *pac_out = NULL;
-	if (getenv("GALN_FASTA_SERIAL")) return galn_fasta_to_pac_serial(fn, prefix);   /* testing */
-	B = read_all(fn, &N, &rereadable);
+	if (getenv("GALN_FASTA_SERIAL")) {   /* testing */
+		if (start < 0 && !preload.b) return galn_fasta_to_pac_serial(fn, prefix);
+		B = read_all(fn, &N, &rereadable, start, end);   /* a part, or what galn index read already: these bytes */
+		l_pac = upstream(fn, prefix, B, N, rereadable);
+		free(B);
+		return l_pac;
+	}
+	B = read_all(fn, &N, &rereadable, start, end);
 	t1 = galn_realtime();
 
 	/* 1. records: the first '>' or '@' anywhere (kseq skips what is before it), then line starts with '>' or '@' */
@@ -491,4 +563,18 @@ int64_t galn_fasta_to_pac(const char *fn, const char *prefix, uint8_t **pac_out)
 	GALN_VLOG("[galn-index] FASTA: read %.2f GB in %.2f s (%.2f GB/s), %lld sequences parsed in %.2f s, files written in %.2f s\n",
 			N / 1e9, t1 - t0, N / 1e9 / (t1 - t0 > 1e-9 ? t1 - t0 : 1e-9), (long long)nrec, t2 - t1, galn_realtime() - t2);
 	return l_pac;
+}
+
+int64_t galn_fasta_to_pac(const char *fn, const char *prefix, uint8_t **pac_out)
+{
+	return fasta_to_pac(fn, prefix, pac_out, -1, -1);
+}
+
+int64_t galn_fasta_range_to_pac(const char *fn, const char *range, const char *prefix, uint8_t **pac_out)
+{
+	char *e;
+	int64_t start = strtoll(range, &e, 10), end = -1;
+	if (e != range && *e == ':' && e[1] >= '0' && e[1] <= '9') end = strtoll(e + 1, &e, 10);
+	if (end < 0 || *e || start < 0 || end <= start) fatal(range, "not a byte range START:END");
+	return fasta_to_pac(fn, prefix, pac_out, start, end);
 }
